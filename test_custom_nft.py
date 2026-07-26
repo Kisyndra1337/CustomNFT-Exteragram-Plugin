@@ -497,9 +497,11 @@ print("46. без доноров список атрибутов возвращ�
 # --- фон читается у приватных полей, а не превращается в чёрный квадрат ---
 class PrivateBackdrop:
     """Поля отдаёт только рефлексия — как в сборках, где они приватные."""
-    def __init__(self, name, center=0, edge=0, pattern=0):
+    def __init__(self, name, center=0, edge=0, pattern=0, backdrop_id=0):
         self._data = {"name": name, "center_color": center,
                       "edge_color": edge, "pattern_color": pattern}
+        if backdrop_id:
+            self._data["backdrop_id"] = backdrop_id
 
     def getClass(self):
         data = self._data
@@ -566,5 +568,39 @@ assert cn.MethodHook is None and cn._CatalogFillHook is None
 assert p._install_catalog_hooks() is False
 assert p._open_native_catalog() is False
 print("53. без MethodHook каталог падает на свой BottomSheet")
+
+# --- выбор восстанавливается тот же, что делали ---
+priv_a = PrivateBackdrop("Aurora", 0x111111, 0x222222, 0xFFFFFF, backdrop_id=41)
+priv_b = PrivateBackdrop("Nebula", 0x333333, 0x444444, 0xFFFFFF, backdrop_id=42)
+assert p._attr_id(priv_a) == 41 and p._attr_id(priv_b) == 42, "id читается рефлексией"
+print("54. id атрибута берётся из приватного поля:", p._attr_id(priv_a), p._attr_id(priv_b))
+
+p._store_state({"backdrop": priv_b})
+assert p._selection()["backdrop"]["center"] == 0x333333, p._selection()["backdrop"]
+assert p._restore([priv_a, priv_b], "backdrop") is priv_b, "вернулся не тот фон"
+print("55. восстанавливается выбранный фон, а не первый из списка")
+
+# --- клоны своих фонов различимы: у каждого свой backdrop_id ---
+ids = [merged.get(i).backdrop_id for i in (1, 2, 3)]
+assert len(set(ids)) == 3, ids
+assert ids[1] == p._custom_backdrop_id("cb_1") and ids[2] == p._custom_backdrop_id("cb_2")
+print("56. у кнопки и каждого своего фона свой backdrop_id:", ids)
+
+# --- свой фон, выбранный в нативной сетке, не теряется ---
+back = p._match_custom_backdrop(merged.get(2))
+assert back and back["id"] == "cb_1" and back["custom"] == "backdrop", back
+p._store_state({"backdrop": merged.get(3)})
+saved_bd = p._selection()["backdrop"]
+assert saved_bd["custom"] == "backdrop" and saved_bd["id"] == "cb_2", saved_bd
+assert p._restore([priv_a, priv_b], "backdrop")["name"] == "Море"
+print("57. свой фон из нативной сетки сохраняется своим:", saved_bd["name"])
+
+# --- фона нет в пуле, но цвета известны: рисуем по ним, а не пусто ---
+p._save_selection({"backdrop": {"id": 777, "name": "Ушедший", "center": 0xABCDEF,
+                                "edge": 0x123456, "pattern_color": 0xFFFFFF}})
+lost = p._restore([priv_a], "backdrop")
+assert lost and lost["center"] == 0xABCDEF and lost["custom"] == "backdrop", lost
+assert p._bd_colors(lost)[0] == p._argb_signed(0xABCDEF)
+print("58. фон не из пула рисуется по сохранённым цветам:", lost["name"])
 
 print("\nВСЕ ПРОВЕРКИ ПРОЙДЕНЫ")

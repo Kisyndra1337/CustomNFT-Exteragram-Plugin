@@ -116,7 +116,7 @@ __id__ = "custom_nft"
 __name__ = "Custom NFT"
 __description__ = "Каталог и конструктор NFT в одном экране, свои фоны с палитрой, свой узор, показ в профиле."
 __author__ = "@you"
-__version__ = "1.10.0"
+__version__ = "1.10.1"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.3"
@@ -136,6 +136,9 @@ GRADIENT_PRESETS = (
 )
 COLOR_SLOTS = (("center", "Центр"), ("edge", "Края"), ("pattern_color", "Узор"))
 CREATE_BG_NAME = "＋ Создать свой фон"
+# свои фоны в нативной сетке — клоны настоящего атрибута; без своего backdrop_id
+# клиент считает их всех одним фоном и рисует не тот, по которому нажали
+CUSTOM_BACKDROP_ID_BASE = 900000
 
 KIND_LABELS = {"model": "model", "backdrop": "backdrop", "pattern": "symbol"}
 KIND_RU = {"model": "модель", "backdrop": "фон", "pattern": "узор"}
@@ -1518,7 +1521,14 @@ class CustomNFTPlugin(BasePlugin):
             self._toast("Нативный конструктор недоступен, открываю свой")
             return False
 
-    def _make_backdrop_attr(self, donor, name, center, edge, pattern_color, rarity=10):
+    def _custom_backdrop_id(self, item_id):
+        """Свой backdrop_id для клона: у донора он один на всех, и клиент считает
+        все мои фоны одним и тем же — подсвечивает и рисует чужой."""
+        digits = "".join(ch for ch in str(item_id or "") if ch.isdigit())
+        return CUSTOM_BACKDROP_ID_BASE + (int(digits) if digits else 0)
+
+    def _make_backdrop_attr(self, donor, name, center, edge, pattern_color,
+                            rarity=10, backdrop_id=0):
         """TL-атрибут фона с моими цветами — нативная сетка рисует его как свой."""
         clone = self._clone_attr(donor, "")
         if clone is None:
@@ -1529,7 +1539,32 @@ class CustomNFTPlugin(BasePlugin):
         self._jset(clone, "pattern_color", self._col(0xFF000000 | (int(pattern_color) & 0xFFFFFF)))
         self._jset(clone, "text_color", self._col(0xFF000000 | (int(pattern_color) & 0xFFFFFF)))
         self._jset(clone, "rarity_permille", int(rarity))
+        if backdrop_id:
+            for field in ("backdrop_id", "backdropId"):
+                if self._jset(clone, field, int(backdrop_id)):
+                    break
         return clone
+
+    def _match_custom_backdrop(self, attr):
+        """Свой фон, вернувшийся из нативной сетки клоном, — снова наш dict.
+        Иначе он сохранится как TL-атрибут, которого нет в списке от сервера,
+        и при следующем открытии фон просто пропадёт."""
+        if attr is None or isinstance(attr, dict):
+            return None
+        wanted = 0
+        for field in ("backdrop_id", "backdropId"):
+            wanted = self._to_int(self._jfield(attr, field), 0)
+            if wanted:
+                break
+        name = self._raw_name(attr)
+        for item in self._custom_backdrops():
+            same_id = wanted and wanted == self._custom_backdrop_id(item.get("id"))
+            same_name = name and name == str(item.get("name") or "")
+            if same_id or same_name:
+                option = dict(item)
+                option["custom"] = "backdrop"
+                return option
+        return None
 
     def _augment_attrs(self, raw, backdrops):
         """Новый список атрибутов: кнопка «Создать свой фон» и мои фоны — первыми
@@ -1540,14 +1575,16 @@ class CustomNFTPlugin(BasePlugin):
         try:
             extra = []
             create = self._make_backdrop_attr(donor, CREATE_BG_NAME, 0x2E2E2E, 0x121212,
-                                              0xFFFFFF, rarity=0)
+                                              0xFFFFFF, rarity=0,
+                                              backdrop_id=CUSTOM_BACKDROP_ID_BASE)
             if create is not None:
                 extra.append(create)
             for item in self._custom_backdrops():
                 attr = self._make_backdrop_attr(
                     donor, item.get("name") or "Мой фон",
                     int(item.get("center") or 0), int(item.get("edge") or 0),
-                    int(item.get("pattern_color") or 0xFFFFFF))
+                    int(item.get("pattern_color") or 0xFFFFFF),
+                    backdrop_id=self._custom_backdrop_id(item.get("id")))
                 if attr is not None:
                     extra.append(attr)
             if not extra:
@@ -2371,6 +2408,8 @@ class CustomNFTPlugin(BasePlugin):
         }
         slot = {"key": "center"}
         hsv = {"h": 0.0, "s": 1.0, "v": 1.0}
+        # своё название пресет затирать не должен — иначе оно «не отображается»
+        renamed = {"by_user": bool(current.get("name"))}
 
         try:
             scroll = ScrollView(ctx)
@@ -2521,7 +2560,8 @@ class CustomNFTPlugin(BasePlugin):
 
             def apply_preset(preset):
                 name, center, edge, pattern_color = preset
-                data["name"] = name
+                if not renamed["by_user"]:
+                    data["name"] = name
                 data["center"], data["edge"], data["pattern_color"] = center, edge, pattern_color
                 paint_preview()
                 paint_slots()
@@ -2565,7 +2605,8 @@ class CustomNFTPlugin(BasePlugin):
 
             def _rename(view):
                 self._input_dialog("Название фона", data["name"], lambda text: (
-                    data.__setitem__("name", text.strip() or "Свой градиент"), paint_preview()))
+                    data.__setitem__("name", text.strip() or "Свой градиент"),
+                    renamed.__setitem__("by_user", True), paint_preview()))
 
             rename_pill = self._pill(ctx, "Название",
                                      Theme.getColor(Theme.key_windowBackgroundWhiteGrayText), _rename)
@@ -3133,6 +3174,10 @@ class CustomNFTPlugin(BasePlugin):
             obj = state.get(kind)
             if obj is None:
                 continue
+            if kind == "backdrop":
+                # из нативной сетки свой фон приходит клоном TL-атрибута —
+                # возвращаем его в свой вид, иначе в пуле его потом не найти
+                obj = self._match_custom_backdrop(obj) or obj
             if isinstance(obj, dict):
                 entry = dict(obj)
                 entry.pop("placeholder", None)
@@ -3140,9 +3185,9 @@ class CustomNFTPlugin(BasePlugin):
                 entry = {"id": self._attr_id(obj), "name": self._raw_name(obj),
                          "rarity": self._rarity_of(obj)}
                 if kind == "backdrop":
-                    entry["center"] = int(getattr(obj, "center_color", 0) or 0)
-                    entry["edge"] = int(getattr(obj, "edge_color", 0) or 0)
-                    entry["pattern_color"] = int(getattr(obj, "pattern_color", 0) or 0)
+                    for key, field in (("center", "center_color"), ("edge", "edge_color"),
+                                       ("pattern_color", "pattern_color")):
+                        entry[key] = self._read_color(obj, field)
             selection[kind] = entry
         self._save_selection(selection)
 
@@ -3160,19 +3205,23 @@ class CustomNFTPlugin(BasePlugin):
                     option["custom"] = stored.get("custom")
                     return option
             return dict(stored)
-        if not pool:
-            return None
         wanted_id = stored.get("id")
-        for attr in pool:
+        for attr in (pool or []):
             try:
                 if wanted_id and self._attr_id(attr) == wanted_id:
                     return attr
             except Exception:
                 continue
         wanted_name = stored.get("name")
-        for attr in pool:
+        for attr in (pool or []):
             if wanted_name and self._raw_name(attr) == wanted_name:
                 return attr
+        if kind == "backdrop" and (stored.get("center") or stored.get("edge")):
+            # выбранного фона в пуле нет (другой базовый подарок, свой клон) —
+            # рисуем по сохранённым цветам, иначе карточка останется пустой
+            fallback = dict(stored)
+            fallback["custom"] = "backdrop"
+            return fallback
         return None
 
     def _edit_title(self, state):
@@ -3927,17 +3976,14 @@ class CustomNFTPlugin(BasePlugin):
     def _attr_id(self, attr):
         if isinstance(attr, dict):
             return "custom:%s:%s" % (attr.get("custom") or "", attr.get("id") or "")
+        # только рефлексией: на приватных полях getattr отдаёт 0, и тогда все
+        # атрибуты получают один и тот же id — восстановление возвращает первый
         for field in ("document_id", "documentId", "backdrop_id", "backdropId", "id"):
-            try:
-                value = int(getattr(attr, field, 0) or 0)
-                if value:
-                    return value
-            except Exception:
-                continue
-        try:
-            return "n:" + str(getattr(attr, "name", "") or "")
-        except Exception:
-            return 0
+            value = self._to_int(self._jfield(attr, field), 0)
+            if value:
+                return value
+        name = self._raw_name(attr)
+        return ("n:" + name) if name else 0
 
     def _col(self, argb):
         argb &= 0xFFFFFFFF
