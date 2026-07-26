@@ -661,4 +661,66 @@ assert p._selection()["backdrop"]["custom"] == "backdrop"
 assert p._selection()["backdrop"]["id"] == "cb_1"
 print("64. свой фон из нативной сетки записан своим:", p._selection()["backdrop"]["name"])
 
+
+# ---------------------------------------------------------------- v1.12
+# --- узор из стикера/эмодзи: у него есть document, значит он уедет в профиль ---
+class PatDonorClass:
+    def newInstance(self): return PatDonor()
+    def getDeclaredFields(self): return []
+    def getSuperclass(self): return None
+    def getSimpleName(self): return "TL_starGiftAttributePattern"
+
+class PatDonor:
+    def __init__(self):
+        self.name = "Wagasa"; self.document = None; self.document_id = 333
+        self.rarity_permille = 2
+    def getClass(self): return PatDonorClass()
+
+class FakeDoc:
+    def __init__(self, did): self.id = did
+
+doc = FakeDoc(555)
+p.set_setting("name_pattern", "")
+p.set_setting("custom_pattern_json",
+              '{"custom":"pattern","kind":"document","doc_id":555,"name":"Пак"}')
+p._doc_cache = {555: doc}
+
+sticker = p._custom_pattern()
+assert sticker["doc_id"] == 555 and p._document_of(sticker) is doc
+print("65. узор-стикер хранится по doc_id и находит документ:", sticker["name"])
+
+pat_attr = p._pattern_attr(sticker, [PatDonor()])
+assert pat_attr.document is doc and pat_attr.document_id == 555
+assert pat_attr.name == "Пак" and PatDonor().document is None, "донор не тронут"
+print("66. узор-стикер превращается в TL-атрибут с документом:", pat_attr.name)
+
+assert p._pattern_attr({"custom": "pattern", "path": "/x/y.png"}, [PatDonor()]) is None
+print("67. фото узора в TL-атрибут не превращается — нужен документ")
+
+back_pat = p._match_custom_pattern(pat_attr)
+assert back_pat and back_pat["doc_id"] == 555 and back_pat["custom"] == "pattern"
+p._native_marks = {}
+p._store_native_selection(None, pat_attr, None)
+assert p._selection()["pattern"]["custom"] == "pattern"
+print("68. узор-стикер из сетки записывается своим, а не TL-атрибутом")
+
+raw2 = JList([ModelDonor(), PatDonor(), BdDonor()])
+merged2 = p._augment_attrs(raw2, [donor])
+kinds = [p._kind_of(merged2.get(i)) for i in range(merged2.size())]
+names2 = [getattr(merged2.get(i), "name", "") for i in range(merged2.size())]
+assert "Пак" in names2, names2
+assert names2.index("Пак") < names2.index("Wagasa"), names2
+print("69. узор-стикер встал в нативную сетку перед обычными:", names2)
+
+# --- кнопка добавления только сохраняет конфиг, добавляет предпросмотр ---
+opened = []
+p._close_sheet = lambda: None
+p._open_preview = lambda: opened.append(True)
+before_entries = len(p._entries())
+p._save_and_add({"model": models[0]})
+assert len(p._entries()) == before_entries, "добавлять должен предпросмотр"
+assert opened, "предпросмотр не открылся"
+assert p._selection()["model"]["name"] == "Plush Pepe"
+print("70. «➤» сохраняет конфиг и уводит в предпросмотр, а не добавляет сам")
+
 print("\nВСЕ ПРОВЕРКИ ПРОЙДЕНЫ")

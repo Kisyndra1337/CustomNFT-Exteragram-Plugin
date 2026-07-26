@@ -24,7 +24,8 @@ def meta(path):
 def main():
     m = meta(SRC)
     os.makedirs(DIST, exist_ok=True)
-    dst = os.path.join(DIST, m["__id__"] + ".plugin")
+    # имя поставки — customnft_v.<версия>, чтобы версии не путались между собой
+    dst = os.path.join(DIST, "customnft_v.{}.plugin".format(m["__version__"]))
     shutil.copyfile(SRC, dst)
     print("{} v{} -> {}".format(m["__name__"], m["__version__"], dst))
 

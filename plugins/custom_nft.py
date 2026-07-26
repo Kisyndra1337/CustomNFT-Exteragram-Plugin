@@ -94,6 +94,13 @@ try:
 except Exception:
     get_cache_dir = None
 
+# наборы стикеров и эмодзи: узор из них — настоящий TL-документ, а значит
+# такой узор, в отличие от фото с диска, доезжает и до профиля
+try:
+    from org.telegram.messenger import MediaDataController
+except Exception:
+    MediaDataController = None
+
 try:
     from android.widget import (EditText, FrameLayout, ImageView, LinearLayout,
                                 ScrollView, TextView)
@@ -116,7 +123,7 @@ __id__ = "custom_nft"
 __name__ = "Custom NFT"
 __description__ = "Каталог и конструктор NFT в одном экране, свои фоны с палитрой, свой узор, показ в профиле."
 __author__ = "@you"
-__version__ = "1.11.0"
+__version__ = "1.12.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.3"
@@ -146,6 +153,10 @@ NAME_KEYS = {"model": "name_model", "backdrop": "name_backdrop", "pattern": "nam
 TABS = (("model", "Models", "◆"), ("backdrop", "Backdrops", "◑"), ("pattern", "Symbols", "♡"))
 
 IMAGE_EXT = [".png", ".jpg", ".jpeg", ".webp"]
+
+# сколько наборов и стикеров показывать в выборе узора, чтобы шит не раздувался
+MAX_STICKER_SETS = 40
+MAX_STICKERS_PER_SET = 30
 
 # код запроса для системного выбора картинки; свой, чтобы не пересечься с клиентом
 PICK_IMAGE_REQUEST = 40311
@@ -732,10 +743,10 @@ class CustomNFTPlugin(BasePlugin):
             self._row("Мои фоны (%d)" % len(self._custom_backdrops()),
                       self._custom_backdrop_summary(), "msg_photo_settings",
                       self._show_backdrops_dialog),
-            self._row("Свой узор из фото", self._custom_pattern_summary(),
+            self._row("Свой узор", self._custom_pattern_summary(),
                       "msg_gallery", self._pick_custom_pattern),
-            self._divider("Градиент попадает и в профиль. Своё фото узора видно только "
-                          "в плагине — у TL-узора должен быть document."),
+            self._divider("Градиент попадает и в профиль. Узор из стикера или эмодзи — "
+                          "тоже: у них есть document. Фото с диска видно только в плагине."),
 
             self._header("Профиль"),
             self._toggle("show_in_profile", "Показывать в профиле", True,
@@ -930,7 +941,7 @@ class CustomNFTPlugin(BasePlugin):
         try:
             raw = self.get_setting("custom_pattern_json", "")
             data = json.loads(raw) if raw else None
-            if isinstance(data, dict) and data.get("path"):
+            if isinstance(data, dict) and (data.get("path") or data.get("doc_id")):
                 return data
         except Exception:
             pass
@@ -939,8 +950,10 @@ class CustomNFTPlugin(BasePlugin):
     def _custom_pattern_summary(self):
         data = self._custom_pattern()
         if not data:
-            return "Не задан — картинка из галереи или Downloads"
-        return os.path.basename(str(data.get("path") or ""))
+            return "Не задан — стикер, эмодзи или фото"
+        if data.get("doc_id"):
+            return "Стикер из «%s» — виден и в профиле" % str(data.get("name") or "набора")
+        return os.path.basename(str(data.get("path") or "")) + " — только в плагине"
 
     # ==================================================================
     # хранилище добавленных NFT
@@ -1564,6 +1577,45 @@ class CustomNFTPlugin(BasePlugin):
                 return option
         return None
 
+    def _custom_pattern_attrs(self, raw):
+        """Свой узор-стикер как настоящий атрибут — нативная сетка покажет его
+        рядом с обычными узорами. Фото с диска сюда не годится: нет документа."""
+        data = self._custom_pattern()
+        if not data or not data.get("doc_id"):
+            return []
+        donors = []
+        try:
+            for index in range(int(raw.size())):
+                item = raw.get(index)
+                if self._kind_of(item) == "pattern":
+                    donors.append(item)
+                    break
+        except Exception:
+            return []
+        attr = self._pattern_attr(data, donors)
+        return [attr] if attr is not None else []
+
+    def _match_custom_pattern(self, attr):
+        """Свой узор, вернувшийся из сетки клоном, — снова наш dict."""
+        if attr is None or isinstance(attr, dict):
+            return None
+        data = self._custom_pattern()
+        wanted = self._to_int(data.get("doc_id"), 0) if data else 0
+        if not wanted:
+            return None
+        doc_id = 0
+        for field in ("document_id", "documentId"):
+            doc_id = self._to_int(self._jfield(attr, field), 0)
+            if doc_id:
+                break
+        if not doc_id:
+            doc_id = self._doc_id_of(self._document_of(attr))
+        if doc_id != wanted:
+            return None
+        option = dict(data)
+        option["custom"] = "pattern"
+        return option
+
     def _augment_attrs(self, raw, backdrops):
         """Новый список атрибутов: кнопка «Создать свой фон» и мои фоны — первыми
         среди фонов, чтобы в сетке Backdrops они стояли в начале."""
@@ -1585,24 +1637,34 @@ class CustomNFTPlugin(BasePlugin):
                     backdrop_id=self._custom_backdrop_id(item.get("id")))
                 if attr is not None:
                     extra.append(attr)
-            if not extra:
+            patterns = self._custom_pattern_attrs(raw)
+            if not extra and not patterns:
                 return raw
 
             ArrayList = jclass("java.util.ArrayList")
             merged = ArrayList()
             inserted = False
+            pattern_done = not patterns
             size = int(raw.size())
             for index in range(size):
                 item = raw.get(index)
-                if not inserted and self._kind_of(item) == "backdrop":
+                kind = self._kind_of(item)
+                if not inserted and kind == "backdrop":
                     for attr in extra:
                         merged.add(attr)
                     inserted = True
+                if not pattern_done and kind == "pattern":
+                    for attr in patterns:
+                        merged.add(attr)
+                    pattern_done = True
                 merged.add(item)
             if not inserted:
                 for attr in extra:
                     merged.add(attr)
-            self.log("attrs augmented: +%d" % len(extra))
+            if not pattern_done:
+                for attr in patterns:
+                    merged.add(attr)
+            self.log("attrs augmented: +%d фон, +%d узор" % (len(extra), len(patterns)))
             return merged
         except Exception as error:
             self.log("augment attrs: " + repr(error))
@@ -1771,29 +1833,22 @@ class CustomNFTPlugin(BasePlugin):
                     state["backdrop"] = option
                     self._toast("Фон подменён своим: " + str(option.get("name") or "свой"))
             self._store_state(state)
-            saved, b64, uid = self._build_saved_gift(
-                model, pattern, state["backdrop"], backdrops)
-            if not b64:
-                return
-            entries = self._entries()
-            entries.append({
-                "uid": uid, "b64": b64, "title": self._title(), "num": self._num(),
-                "model_name": self._display_name("model", model),
-                "backdrop_name": self._display_name("backdrop", state["backdrop"]),
-                "pattern_name": self._display_name("pattern", pattern),
-            })
-            self._save_entries(entries)
-            injected = self._inject_live(saved)
-            self._notify_profile()
             try:
                 sheet.dismiss()
             except Exception:
                 pass
             self._native_sheet = None
-            self._toast("NFT добавлен в профиль" + (" ✓" if injected else " — открой профиль заново"))
+            self._open_preview_to_add()
         except Exception as error:
             self._toast("сохранение: " + repr(error)[:130])
             self.log("save_from_native: " + repr(error))
+
+    def _open_preview_to_add(self):
+        """Кнопки добавления только сохраняют конфиг, а собирается подарок в
+        «Предпросмотр NFT»: там характеристики перечитываются под текущий базовый
+        подарок, и в профиль уезжает ровно то, что показано на карточке."""
+        self._toast("Выбор сохранён — проверь и добавь из предпросмотра")
+        run_on_ui_thread(self._open_preview, 250)
 
     def _show_constructor(self, models, patterns, backdrops):
         ctx = self._context()
@@ -2721,11 +2776,233 @@ class CustomNFTPlugin(BasePlugin):
         self._gradient_sheet = None
 
     def _pick_custom_pattern(self, state=None):
+        """Свой узор: стикер или эмодзи (у них есть document, поэтому такой узор
+        попадает и в профиль) либо картинка с диска (только внутри плагина)."""
+        ctx = self._context()
+        if ctx is None or AlertDialogBuilder is None:
+            self._pick_pattern_sticker(state)
+            return
+
+        def _chosen(dialog, which):
+            try:
+                dialog.dismiss()
+            except Exception:
+                pass
+            if which == 0:
+                self._pick_pattern_sticker(state)
+            else:
+                self._pick_pattern_photo(state)
+
+        try:
+            builder = AlertDialogBuilder(ctx)
+            builder.set_title("Свой узор")
+            builder.set_items(["Стикер или эмодзи — виден и в профиле",
+                               "Фото из проводника — только в плагине"], _chosen)
+            builder.set_negative_button("Отмена", lambda d, w: d.dismiss())
+            run_on_ui_thread(builder.show)
+        except Exception as error:
+            self.log("pattern choice: " + repr(error))
+            self._pick_pattern_sticker(state)
+
+    def _pick_pattern_photo(self, state=None):
         """Отправляем пользователя в системный проводник; если тот недоступен —
         показываем прежний список файлов из папок Telegram."""
         if self._open_system_picker(state):
             return
         self._pick_pattern_from_disk(state)
+
+    # --- узор из стикера или премиум-эмодзи ------------------------------
+
+    def _sticker_groups(self):
+        """(название, [документы]) — недавние стикеры, паки эмодзи, наборы стикеров."""
+        if MediaDataController is None:
+            return []
+        try:
+            from org.telegram.messenger import UserConfig
+            controller = MediaDataController.getInstance(UserConfig.selectedAccount)
+        except Exception as error:
+            self.log("sticker sets: " + repr(error))
+            return []
+        if controller is None:
+            return []
+
+        def _items(value):
+            out = []
+            try:
+                for index in range(int(value.size())):
+                    document = value.get(index)
+                    if document is not None:
+                        out.append(document)
+            except Exception:
+                pass
+            return out
+
+        groups = []
+        try:
+            recent = _items(controller.getRecentStickers(
+                self._media_type(controller, "TYPE_IMAGE", 0)))
+            if recent:
+                groups.append(("Недавние", recent[:40]))
+        except Exception:
+            pass
+        for attr, fallback, label in (("TYPE_EMOJIPACKS", 5, "Эмодзи"),
+                                      ("TYPE_IMAGE", 0, "Стикеры")):
+            try:
+                sets = controller.getStickerSets(self._media_type(controller, attr, fallback))
+                for index in range(int(sets.size())):
+                    pack = sets.get(index)
+                    documents = _items(self._jfield(pack, "documents"))
+                    if not documents:
+                        continue
+                    title = ""
+                    try:
+                        title = str(self._jfield(self._jfield(pack, "set"), "title") or "")
+                    except Exception:
+                        title = ""
+                    groups.append((title or label, documents))
+            except Exception as error:
+                self.log("sticker sets %s: %s" % (label, repr(error)))
+        return groups
+
+    def _media_type(self, controller, name, fallback):
+        for holder in (MediaDataController, controller):
+            try:
+                value = getattr(holder, name, None)
+                if value is not None:
+                    return int(value)
+            except Exception:
+                continue
+        return fallback
+
+    def _doc_id_of(self, document):
+        for field in ("id", "document_id"):
+            value = self._to_int(self._jfield(document, field), 0)
+            if value:
+                return value
+        return 0
+
+    def _resolve_document(self, doc_id):
+        """TL-документ по id: кэш плагина, затем кэш эмодзи клиента, затем наборы."""
+        doc_id = self._to_int(doc_id, 0)
+        if not doc_id:
+            return None
+        cache = getattr(self, "_doc_cache", None)
+        if cache is None:
+            cache = self._doc_cache = {}
+        if doc_id in cache:
+            return cache[doc_id]
+        document = None
+        try:
+            from org.telegram.messenger import UserConfig
+            drawable = jclass("org.telegram.ui.Components.AnimatedEmojiDrawable")
+            document = drawable.findDocument(UserConfig.selectedAccount, doc_id)
+        except Exception:
+            document = None
+        if document is None:
+            for _, documents in self._sticker_groups():
+                for item in documents:
+                    if self._doc_id_of(item) == doc_id:
+                        document = item
+                        break
+                if document is not None:
+                    break
+        if document is not None:
+            cache[doc_id] = document
+        return document
+
+    def _pick_pattern_sticker(self, state=None):
+        ctx = self._context()
+        if ctx is None or BottomSheet is None:
+            self._toast("UI недоступен")
+            return
+        groups = self._sticker_groups()
+        if not groups:
+            self._toast("Не нашёл наборов стикеров — открой их в Telegram и повтори")
+            return
+        try:
+            scroll = ScrollView(ctx)
+            column = LinearLayout(ctx)
+            column.setOrientation(LinearLayout.VERTICAL)
+            pad = AndroidUtilities.dp(12)
+            column.setPadding(pad, pad, pad, AndroidUtilities.dp(24))
+
+            head = TextView(ctx)
+            head.setText("Узор из стикера или эмодзи")
+            head.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 19)
+            head.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+            try:
+                head.setTypeface(AndroidUtilities.bold())
+            except Exception:
+                pass
+            column.addView(head, LinearLayout.LayoutParams(-1, -2))
+
+            hint = TextView(ctx)
+            hint.setText("У них есть document — такой узор виден и в профиле")
+            hint.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13)
+            hint.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
+            hlp = LinearLayout.LayoutParams(-1, -2)
+            hlp.bottomMargin = AndroidUtilities.dp(6)
+            column.addView(hint, hlp)
+
+            cell = AndroidUtilities.dp(52)
+            for title, documents in groups[:MAX_STICKER_SETS]:
+                label = TextView(ctx)
+                label.setText(title)
+                label.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14)
+                label.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
+                llp = LinearLayout.LayoutParams(-1, -2)
+                llp.topMargin = AndroidUtilities.dp(14)
+                column.addView(label, llp)
+
+                row = None
+                for index, document in enumerate(documents[:MAX_STICKERS_PER_SET]):
+                    if index % 5 == 0:
+                        row = LinearLayout(ctx)
+                        row.setOrientation(LinearLayout.HORIZONTAL)
+                        rlp = LinearLayout.LayoutParams(-1, -2)
+                        rlp.topMargin = AndroidUtilities.dp(6)
+                        column.addView(row, rlp)
+                    holder = FrameLayout(ctx)
+                    self._add_doc(ctx, holder, document, cell)
+                    holder.setOnClickListener(self._click(
+                        lambda v, d=document, t=title: self._use_pattern_document(d, t, state)))
+                    clp = LinearLayout.LayoutParams(0, cell, 1.0)
+                    clp.rightMargin = AndroidUtilities.dp(6)
+                    row.addView(holder, clp)
+
+            scroll.addView(column)
+            builder = BottomSheet.Builder(ctx)
+            builder.setCustomView(scroll)
+            self._sticker_sheet = builder.create()
+            self._show_sheet_animated(self._sticker_sheet, scroll)
+        except Exception as error:
+            self._toast("стикеры: " + repr(error)[:130])
+            self.log("sticker picker: " + repr(error))
+
+    def _use_pattern_document(self, document, title="", state=None):
+        doc_id = self._doc_id_of(document)
+        if not doc_id:
+            self._toast("У стикера нет id")
+            return
+        data = {"custom": "pattern", "kind": "document", "doc_id": doc_id,
+                "name": str(title or "Свой узор"), "rarity": 0.0}
+        cache = getattr(self, "_doc_cache", None)
+        if cache is None:
+            cache = self._doc_cache = {}
+        cache[doc_id] = document
+        self.set_setting("custom_pattern_json", json.dumps(data), reload_settings=True)
+        self._store_state({"pattern": dict(data)})
+        if state is not None:
+            state["pattern"] = dict(data)
+            self._refresh_state(state)
+        try:
+            sheet = getattr(self, "_sticker_sheet", None)
+            if sheet is not None:
+                sheet.dismiss()
+        except Exception:
+            pass
+        self._sticker_sheet = None
+        self._toast("Узор из «%s» выбран" % (title or "набора"))
 
     def _open_system_picker(self, state=None):
         ctx = self._context()
@@ -3054,12 +3331,16 @@ class CustomNFTPlugin(BasePlugin):
                      for index, value in enumerate(values))
 
     def _document_of(self, obj):
-        if obj is None or isinstance(obj, dict):
+        if obj is None:
             return None
+        if isinstance(obj, dict):
+            # свой узор из стикера или эмодзи — за ним стоит настоящий документ
+            return self._resolve_document(obj.get("doc_id"))
         try:
-            return getattr(obj, "document", None)
+            document = getattr(obj, "document", None)
         except Exception:
-            return None
+            document = None
+        return document if document is not None else self._jfield(obj, "document")
 
     def _pattern_view(self, ctx, pattern, size, color):
         """View узора: TL-документ или картинка пользователя."""
@@ -3067,7 +3348,11 @@ class CustomNFTPlugin(BasePlugin):
             return None
         if isinstance(pattern, dict):
             path = pattern.get("path")
-            if not path or BitmapFactory is None or ImageView is None:
+            if not path:
+                # узор-стикер рисуем тем же путём, что и обычный TL-узор
+                document = self._resolve_document(pattern.get("doc_id"))
+                return self._document_view(ctx, document, size, color) if document else None
+            if BitmapFactory is None or ImageView is None:
                 return None
             try:
                 bitmap = BitmapFactory.decodeFile(str(path))
@@ -3087,7 +3372,10 @@ class CustomNFTPlugin(BasePlugin):
                 return view
             except Exception:
                 return None
-        document = self._document_of(pattern)
+        return self._document_view(ctx, self._document_of(pattern), size, color)
+
+    def _document_view(self, ctx, document, size, color=None):
+        """BackupImageView с TL-документом — и для узора-стикера, и для TL-узора."""
         if document is None or BackupImageView is None or ImageLocation is None:
             return None
         try:
@@ -3257,10 +3545,8 @@ class CustomNFTPlugin(BasePlugin):
 
     def _save_and_add(self, state):
         self._store_state(state)
-        pools = state.get("pools") or {}
         self._close_sheet()
-        self._add_with_attrs(pools.get("model") or [], pools.get("pattern") or [],
-                             pools.get("backdrop") or [])
+        self._open_preview_to_add()
 
     def _store_state(self, state):
         # дополняем прошлый выбор, а не затираем его — сюда приходят и частичные правки
@@ -3273,6 +3559,8 @@ class CustomNFTPlugin(BasePlugin):
                 # из нативной сетки свой фон приходит клоном TL-атрибута —
                 # возвращаем его в свой вид, иначе в пуле его потом не найти
                 obj = self._match_custom_backdrop(obj) or obj
+            elif kind == "pattern":
+                obj = self._match_custom_pattern(obj) or obj
             if isinstance(obj, dict):
                 entry = dict(obj)
                 entry.pop("placeholder", None)
@@ -3513,7 +3801,37 @@ class CustomNFTPlugin(BasePlugin):
         self._jset(clone, "text_color", int(backdrop.get("pattern_color") or 0xFFFFFF))
         return clone
 
-    def _build_saved_gift(self, model_a, pattern_a, backdrop_a, backdrop_pool=None):
+    def _pattern_attr(self, pattern, pool):
+        """Свой узор → клон настоящего pattern-атрибута с моим документом.
+        У стикера и эмодзи document есть, у файла с диска — нет, поэтому в
+        профиль уезжает только первый."""
+        if pattern is None:
+            return None
+        if not isinstance(pattern, dict):
+            return self._clone_attr(pattern, self._custom_name("pattern"))
+        document = self._document_of(pattern)
+        if document is None:
+            return None
+        donor = None
+        for attr in (pool or []):
+            if self._kind_of(attr) == "pattern":
+                donor = attr
+                break
+        clone = self._clone_attr(donor, "")
+        if clone is None:
+            return None
+        self._jset(clone, "name", self._custom_name("pattern")
+                   or str(pattern.get("name") or "Свой узор"))
+        self._jset(clone, "document", document)
+        doc_id = self._to_int(pattern.get("doc_id"), 0) or self._doc_id_of(document)
+        if doc_id:
+            for field in ("document_id", "documentId"):
+                if self._jset(clone, field, int(doc_id)):
+                    break
+        return clone
+
+    def _build_saved_gift(self, model_a, pattern_a, backdrop_a, backdrop_pool=None,
+                          pattern_pool=None):
         try:
             ArrayList = jclass("java.util.ArrayList")
             Unique = jclass("org.telegram.tgnet.tl.TL_stars$TL_starGiftUnique")
@@ -3536,11 +3854,11 @@ class CustomNFTPlugin(BasePlugin):
                 self._jset(gift, "owner_id", self._my_uid())
 
             model = self._clone_attr(model_a, self._custom_name("model"))
-            pattern = self._clone_attr(pattern_a, self._custom_name("pattern"))
+            pattern = self._pattern_attr(pattern_a, pattern_pool or [])
             backdrop = self._backdrop_attr(backdrop_a, backdrop_pool or [])
 
             if pattern is None and isinstance(pattern_a, dict):
-                self._toast("Своё фото узора в профиль не попадёт — нужен TL-документ")
+                self._toast("Фото узора в профиль не попадёт — выбери стикер или эмодзи")
 
             # порядок как у сервера: модель, узор, фон
             attributes = ArrayList()
@@ -3735,7 +4053,7 @@ class CustomNFTPlugin(BasePlugin):
             self._toast("Не нашёл сохранённые характеристики")
             return
 
-        saved, b64, uid = self._build_saved_gift(model, pattern, backdrop, backdrops)
+        saved, b64, uid = self._build_saved_gift(model, pattern, backdrop, backdrops, patterns)
         if not b64:
             return
 
