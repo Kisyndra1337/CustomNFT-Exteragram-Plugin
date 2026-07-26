@@ -603,4 +603,62 @@ assert lost and lost["center"] == 0xABCDEF and lost["custom"] == "backdrop", los
 assert p._bd_colors(lost)[0] == p._argb_signed(0xABCDEF)
 print("58. фон не из пула рисуется по сохранённым цветам:", lost["name"])
 
+
+# ---------------------------------------------------------------- v1.11
+# --- лишние тумблеры убраны из настроек ---
+titles = [getattr(x, "kw", {}).get("text", "") for x in p._custom_nft_tab()]
+for gone in ("Нативный каталог", "Каталог по тапу на процент", "Записывать владельца"):
+    assert gone not in titles, gone
+assert "Нативный конструктор" in titles
+print("59. в настройках остался только нужный тумблер конструктора")
+
+# --- выбранное фото становится текущим узором, а не просто лежит в настройках ---
+p._save_selection({})
+p._use_pattern_file("/data/user/0/app/files/custom_nft_patterns/pattern_7.webp")
+assert p._selection()["pattern"]["path"].endswith("pattern_7.webp"), p._selection()
+assert p._restore([], "pattern")["custom"] == "pattern"
+print("60. фото сразу становится выбранным узором:", p._selection()["pattern"]["name"])
+
+# --- ответ проводника обрабатывается один раз, даже если каналов два ---
+imported = []
+p._import_picked_image = lambda uri: (imported.append(uri) or
+                                      "/data/user/0/app/files/custom_nft_patterns/pic_9.png")
+
+class FakeIntent:
+    def getData(self): return "content://pick/9"
+
+p._image_done, p._image_state = 0, None
+p._on_image_result([31337, -1, FakeIntent()])                 # чужой код запроса
+assert not imported, "чужой ответ не наш"
+p._on_image_result([cn.PICK_IMAGE_REQUEST, -1, FakeIntent()])
+p._on_image_result([cn.PICK_IMAGE_REQUEST, -1, FakeIntent()])  # второй канал
+assert len(imported) == 1, imported
+assert p._custom_pattern()["path"].endswith("pic_9.png")
+print("61. фото из проводника импортируется ровно один раз:", len(imported))
+
+p._image_done = 0
+p._on_image_result([cn.PICK_IMAGE_REQUEST, 0, None])           # пользователь вышел
+assert len(imported) == 1
+print("62. отмена в проводнике ничего не меняет")
+
+# --- выбор в нативном шите записывается сразу, а не только при добавлении ---
+p._save_selection({})
+p._native_marks = {}
+p._store_native_selection(models[0], None, priv_a)
+assert p._selection()["model"]["name"] == "Plush Pepe"
+assert p._selection()["backdrop"]["name"] == "Aurora", p._selection()["backdrop"]
+before = p.get_setting("selection_json")
+p._store_native_selection(models[0], None, priv_a)      # ничего не поменялось
+assert p.get_setting("selection_json") == before
+p._store_native_selection(models[1], None, priv_b)
+assert p._selection()["backdrop"]["name"] == "Nebula"
+print("63. выбор из нативного шита сохраняется на лету:", p._selection()["backdrop"]["name"])
+
+# свой фон из сетки нативного шита тоже записывается своим, а не TL-атрибутом
+p._native_marks = {}
+p._store_native_selection(None, None, merged.get(2))
+assert p._selection()["backdrop"]["custom"] == "backdrop"
+assert p._selection()["backdrop"]["id"] == "cb_1"
+print("64. свой фон из нативной сетки записан своим:", p._selection()["backdrop"]["name"])
+
 print("\nВСЕ ПРОВЕРКИ ПРОЙДЕНЫ")

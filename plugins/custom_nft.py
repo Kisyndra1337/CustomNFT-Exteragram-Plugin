@@ -116,7 +116,7 @@ __id__ = "custom_nft"
 __name__ = "Custom NFT"
 __description__ = "Каталог и конструктор NFT в одном экране, свои фоны с палитрой, свой узор, показ в профиле."
 __author__ = "@you"
-__version__ = "1.10.1"
+__version__ = "1.11.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.3"
@@ -396,6 +396,9 @@ class CustomNFTPlugin(BasePlugin):
         self._catalog_hooks_done = False
         self._catalog_ctrl = None
         self._image_observer = None
+        self._image_state = None
+        self._image_done = 0
+        self._activity_hook_refs = []
         hooked = []
         for name in SAVED_GIFTS_REQUESTS:
             try:
@@ -414,13 +417,15 @@ class CustomNFTPlugin(BasePlugin):
         self._close_catalog()
         self._stop_image_result()
         for ref in (getattr(self, "_sheet_hook_refs", []) or []) + \
-                   (getattr(self, "_catalog_hook_refs", []) or []):
+                   (getattr(self, "_catalog_hook_refs", []) or []) + \
+                   (getattr(self, "_activity_hook_refs", []) or []):
             try:
                 self.unhook_method(ref)
             except Exception:
                 continue
         self._sheet_hook_refs = []
         self._catalog_hook_refs = []
+        self._activity_hook_refs = []
         self._catalog_hooks_done = False
         self._catalog_ctrl = None
 
@@ -739,21 +744,13 @@ class CustomNFTPlugin(BasePlugin):
                          "Выключено — видно и на чужих профилях (локально)", "msg_contacts"),
             self._toggle("pin_to_top", "Закреплять в профиле", False,
                          "Флаг pinned_to_top у новых NFT", "msg_pin"),
-            self._toggle("native_catalog", "Нативный каталог", True,
-                         "Открывать каталог на экране Telegram, как в eblanNFT",
-                         "msg_premium_liststar"),
             self._toggle("native_constructor", "Нативный конструктор", True,
-                         "Открывать StarGiftPreviewSheet Telegram, как в eblanNFT",
+                         "Открывать StarGiftPreviewSheet Telegram, как в eblanNFT. "
+                         "Свой узор из фото работает только в своём конструкторе",
                          "msg_photo_settings"),
             self._toggle("force_custom_backdrop", "Всегда свой градиент", False,
                          "Подменять фон своим при сохранении из нативного конструктора",
                          "msg_colors"),
-            self._toggle("percent_opens_catalog", "Каталог по тапу на процент", True,
-                         "В окне подарка тап по «1%» открывает нужную вкладку каталога",
-                         "msg_photo_paint"),
-            self._toggle("set_owner", "Записывать владельца", False,
-                         "owner_id в подарке. Иногда мешает отрисовке — по умолчанию выкл",
-                         "msg_contacts"),
             self._row("Диагностика NFT", "Что лежит в последнем добавленном подарке",
                       "msg_info", self._show_diagnostics),
             self._text_field("nft_num", "Номер экземпляра", "1",
@@ -1482,6 +1479,7 @@ class CustomNFTPlugin(BasePlugin):
             self._native_sheet = sheet
             self._native_gen = getattr(self, "_native_gen", 0) + 1
             self._last_native_backdrop = None
+            self._native_marks = {}
             sheet.show()
             self._kill_sheet_anim(sheet)
 
@@ -1626,11 +1624,32 @@ class CustomNFTPlugin(BasePlugin):
                 previous = getattr(self, "_last_native_backdrop", None)
                 self._seed_sheet(sheet, (model, pattern, previous))
                 self._edit_custom_backdrop(native=True)
-            elif backdrop is not None:
-                self._last_native_backdrop = backdrop
+            else:
+                if backdrop is not None:
+                    self._last_native_backdrop = backdrop
+                # выбор записываем на лету: раньше он сохранялся только при
+                # добавлении в профиль, и до тех пор «фон не выбирался»
+                self._store_native_selection(model, pattern, backdrop)
         except Exception as error:
             self.log("watch selection: " + repr(error))
         run_on_ui_thread(lambda: self._watch_native_selection(sheet, gen), 400)
+
+    def _store_native_selection(self, model, pattern, backdrop):
+        """Сохраняем то, что выбрано в нативном шите, как только оно изменилось."""
+        marks = dict(getattr(self, "_native_marks", None) or {})
+        picked = {}
+        for kind, obj in (("model", model), ("pattern", pattern), ("backdrop", backdrop)):
+            if obj is None:
+                continue
+            mark = str(self._attr_id(obj))
+            if marks.get(kind) == mark:
+                continue
+            marks[kind] = mark
+            picked[kind] = obj
+        if not picked:
+            return
+        self._native_marks = marks
+        self._store_state(picked)
 
     def _seed_sheet(self, sheet, seed):
         """Предвыбор модели/узора/фона в нативном шите."""
@@ -2187,6 +2206,9 @@ class CustomNFTPlugin(BasePlugin):
                 self._pick_custom_pattern(state)           # «Своё фото» ещё не выбрано
                 return
             state[kind] = item
+            # записываем сразу: раньше выбор жил только до закрытия конструктора,
+            # если не нажать пилюлю с процентом — отсюда «фон не выбирается»
+            self._store_state({kind: item})
             on_pick()
 
         cell.setOnClickListener(self._click(pick))
@@ -2620,8 +2642,9 @@ class CustomNFTPlugin(BasePlugin):
                     refresh = state.get("refresh")
                     if refresh:
                         refresh()
+                # фон выбран — сохраняем всегда, а не только для нативного шита
+                self._store_state({"backdrop": dict(data)})
                 if native:
-                    self._store_state({"backdrop": dict(data)})
                     if saved:
                         # фон уехал в список — переоткрываем конструктор, чтобы он
                         # появился ячейкой в сетке Backdrops
@@ -2706,8 +2729,9 @@ class CustomNFTPlugin(BasePlugin):
 
     def _open_system_picker(self, state=None):
         ctx = self._context()
-        if ctx is None or jclass is None or dynamic_proxy is None:
+        if ctx is None or jclass is None:
             return False
+        self._image_done = 0                  # новый выбор — ждём ответ заново
         if not self._await_image_result(state):
             return False
         try:
@@ -2727,24 +2751,34 @@ class CustomNFTPlugin(BasePlugin):
             return False
 
     def _await_image_result(self, state=None):
-        """Ждём ответ проводника: клиент рассылает его как onActivityResultReceived."""
+        """Ответ проводника ловим двумя путями: рассылкой onActivityResultReceived
+        и хуком LaunchActivity.onActivityResult. Одного канала мало — какой из них
+        живой, зависит от сборки, а без ответа выбор фото молча зависает."""
+        self._stop_image_result()
+        self._image_state = state
+        armed = self._add_image_observer()
+        if self._install_activity_result_hook():
+            armed = True
+        if not armed:
+            self.log("image result: ни одного канала ответа")
+        return armed
+
+    def _add_image_observer(self):
         try:
             from org.telegram.messenger import NotificationCenter
         except Exception:
             return False
         event = getattr(NotificationCenter, "onActivityResultReceived", None)
-        if event is None:
+        if event is None or dynamic_proxy is None or jclass is None:
             return False
-        self._stop_image_result()
         plugin = self
-
         try:
             Delegate = jclass("org.telegram.messenger.NotificationCenter$NotificationCenterDelegate")
 
             class _Observer(dynamic_proxy(Delegate)):
                 def didReceivedNotification(self2, event_id, account, args):
                     try:
-                        plugin._on_image_result(args, state)
+                        plugin._on_image_result(args)
                     except Exception as error:
                         plugin.log("image result: " + repr(error))
 
@@ -2752,7 +2786,6 @@ class CustomNFTPlugin(BasePlugin):
         except Exception as error:
             self.log("image observer: " + repr(error))
             return False
-
         # ссылку держим сами: без неё прокси соберёт сборщик мусора до ответа
         self._image_observer = observer
         self._image_event = event
@@ -2765,7 +2798,58 @@ class CustomNFTPlugin(BasePlugin):
             return False
         return True
 
+    def _install_activity_result_hook(self):
+        """Хук ставим один раз на всю жизнь плагина: он дешёвый и срабатывает
+        только на наш код запроса."""
+        if getattr(self, "_activity_hook_refs", None):
+            return True
+        if MethodHook is None or getattr(self, "hook_method", None) is None:
+            return False
+        activity_class = None
+        for name in ("org.telegram.ui.LaunchActivity",):
+            try:
+                activity_class = find_class(name) if find_class else None
+                if activity_class is None:
+                    from java.lang import Class as JavaClass
+                    activity_class = JavaClass.forName(name)
+            except Exception:
+                activity_class = None
+            if activity_class is not None:
+                break
+        if activity_class is None:
+            return False
+        plugin = self
+
+        class _ResultHook(MethodHook):
+            def after_hooked_method(self2, param):
+                try:
+                    plugin._on_image_result(param.args)
+                except Exception as error:
+                    plugin.log("image result hook: " + repr(error))
+
+        refs = []
+        try:
+            for method in activity_class.getDeclaredMethods():
+                try:
+                    if str(method.getName()) != "onActivityResult":
+                        continue
+                    method.setAccessible(True)
+                    ref = self.hook_method(method, _ResultHook())
+                    if ref is not None:
+                        refs.append(ref)
+                except Exception:
+                    continue
+        except Exception as error:
+            self.log("activity result hook: " + repr(error))
+            return False
+        if not refs:
+            return False
+        self._activity_hook_refs = refs
+        self.log("activity result hook: %d" % len(refs))
+        return True
+
     def _stop_image_result(self):
+        self._image_state = None
         observer = getattr(self, "_image_observer", None)
         event = getattr(self, "_image_event", None)
         self._image_observer = None
@@ -2778,13 +2862,17 @@ class CustomNFTPlugin(BasePlugin):
         except Exception:
             pass
 
-    def _on_image_result(self, args, state=None):
+    def _on_image_result(self, args):
         try:
             request = int(args[0])
         except Exception:
             return
         if request != PICK_IMAGE_REQUEST:
             return
+        state = getattr(self, "_image_state", None)
+        if getattr(self, "_image_done", 0) == request:
+            return                            # второй канал уже отработал
+        self._image_done = request
         self._stop_image_result()
         try:
             result = int(args[1])
@@ -2848,10 +2936,17 @@ class CustomNFTPlugin(BasePlugin):
         data = {"custom": "pattern", "name": os.path.splitext(os.path.basename(path))[0],
                 "path": path, "rarity": 0.0}
         self.set_setting("custom_pattern_json", json.dumps(data), reload_settings=True)
-        self._toast("Узор из фото сохранён")
+        # выбранное фото сразу становится текущим узором, иначе оно просто лежит
+        # в настройках и нигде не появляется
+        self._store_state({"pattern": dict(data)})
         if state is not None:
             state["pattern"] = dict(data)
             self._refresh_state(state)
+        if state is None and self.get_setting("native_constructor", True):
+            self._toast("Узор сохранён. Виден в своём конструкторе — "
+                        "нативный шит чужие картинки не показывает")
+        else:
+            self._toast("Узор из фото сохранён")
 
     def _pick_pattern_from_disk(self, state=None):
         ctx = self._context()
