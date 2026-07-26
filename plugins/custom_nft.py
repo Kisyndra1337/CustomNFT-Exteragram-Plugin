@@ -116,7 +116,7 @@ __id__ = "custom_nft"
 __name__ = "Custom NFT"
 __description__ = "Каталог и конструктор NFT в одном экране, свои фоны с палитрой, свой узор, показ в профиле."
 __author__ = "@you"
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.3"
@@ -144,6 +144,11 @@ TABS = (("model", "Models", "◆"), ("backdrop", "Backdrops", "◑"), ("pattern"
 
 IMAGE_EXT = [".png", ".jpg", ".jpeg", ".webp"]
 
+# код запроса для системного выбора картинки; свой, чтобы не пересечься с клиентом
+PICK_IMAGE_REQUEST = 40311
+MIME_EXT = {"image/png": ".png", "image/webp": ".webp",
+            "image/jpeg": ".jpg", "image/jpg": ".jpg"}
+
 # Имя запроса профильных подарков зависит от сборки клиента — вешаемся на все варианты.
 SAVED_GIFTS_REQUESTS = (
     "getSavedStarGifts",
@@ -152,6 +157,225 @@ SAVED_GIFTS_REQUESTS = (
     "TL_payments_getSavedStarGifts",
     "payments_getSavedStarGifts",
 )
+
+# ======================================================================
+# нативный каталог: перехват ResaleGiftsFragment (порт из eblanNFT)
+# ======================================================================
+# Хуки холодные — методы зовутся только пока открыт экран каталога, профиль
+# и остальной клиент их не задевают.
+
+if MethodHook is not None:
+
+    class _CatalogHook(MethodHook):
+        """Общее: сработать только на нашем экземпляре фрагмента."""
+
+        def __init__(self, plugin):
+            super().__init__()
+            self.plugin = plugin
+
+        def _mine(self, param):
+            try:
+                ctrl = getattr(self.plugin, "_catalog_ctrl", None)
+                if ctrl is None or ctrl.fragment is None:
+                    return None
+                return ctrl if ctrl.fragment.equals(param.thisObject) else None
+            except Exception:
+                return None
+
+    class _CatalogUpdateHook(_CatalogHook):
+        """Серверное обновление списка гасим — список у нас свой."""
+
+        def before_hooked_method(self, param):
+            if self._mine(param) is not None:
+                try:
+                    param.setResult(None)
+                except Exception:
+                    pass
+
+    class _CatalogFillHook(_CatalogHook):
+        """Вместо лотов перепродажи кладём в адаптер подарки каталога."""
+
+        def before_hooked_method(self, param):
+            ctrl = self._mine(param)
+            if ctrl is None:
+                return
+            try:
+                param.setResult(None)
+                ctrl._fill(param.args[0], param.args[1])
+            except Exception:
+                pass
+
+    class _CatalogClickHook(_CatalogHook):
+        """Тап по ячейке уводит в наш конструктор, а не в покупку."""
+
+        def before_hooked_method(self, param):
+            ctrl = self._mine(param)
+            if ctrl is None:
+                return
+            try:
+                param.setResult(None)
+                ctrl._click_item(param.args[0])
+            except Exception:
+                pass
+
+else:
+    _CatalogUpdateHook = _CatalogFillHook = _CatalogClickHook = None
+
+
+class _NativeCatalog:
+    """Каталог NFT на настоящем экране Telegram: те же ячейки подарков, что
+    в «Мои подарки → + → NFT подарок» у eblanNFT. Тап открывает конструктор."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+        self.fragment = None
+        self.adapter = None
+        self.items = []
+        self._retry = 0
+        self._cell_variant = -1
+
+    def show(self):
+        plugin = self.plugin
+        Fragment = jclass("org.telegram.ui.Gifts.ResaleGiftsFragment")
+        uid = plugin._my_uid()
+        title = "Каталог NFT"
+        # сигнатура конструктора гуляет между сборками — перебираем известные
+        attempts = (
+            lambda: Fragment(uid, title, 0, None),
+            lambda: Fragment(int(uid), title, 0, None),
+            lambda: Fragment(uid, title, None),
+            lambda: Fragment(uid, title),
+            lambda: Fragment(uid),
+            lambda: Fragment(),
+        )
+        last = None
+        for index, build in enumerate(attempts):
+            try:
+                fragment = build()
+            except Exception as error:
+                last = error
+                continue
+            if fragment is not None:
+                self.fragment = fragment
+                plugin.log("catalog: fragment ctor variant=%d" % index)
+                break
+        if self.fragment is None:
+            raise last or Exception("ResaleGiftsFragment ctor unavailable")
+        plugin._catalog_ctrl = self
+        get_last_fragment().presentFragment(self.fragment)
+        run_on_ui_thread(self._init, 150)
+
+    def _init(self):
+        plugin = self.plugin
+        try:
+            list_view = plugin._jfield(self.fragment, "listView")
+            empty = plugin._jfield(self.fragment, "emptyView")
+            if empty is not None:
+                try:
+                    empty.setVisibility(View.GONE)
+                    empty.setAlpha(0.0)
+                except Exception:
+                    pass
+            self.adapter = plugin._jfield(list_view, "adapter") if list_view is not None else None
+            self.items = plugin._catalog_items()
+            plugin.log("catalog: init adapter=%s items=%d" % (
+                self.adapter is not None, len(self.items or [])))
+            self._refresh()
+            if not self.items:
+                plugin._toast("Загружаю каталог подарков…")
+                try:
+                    controller = plugin._stars_controller()
+                    if controller is not None:
+                        controller.loadStarGifts()
+                except Exception:
+                    pass
+                run_on_ui_thread(self._retry_load, 1000)
+        except Exception as error:
+            plugin.log("catalog init: " + repr(error))
+
+    def _retry_load(self):
+        if self.fragment is None or self.items:
+            return
+        self.items = self.plugin._catalog_items()
+        self._refresh()
+        if self.items:
+            return
+        self._retry += 1
+        if self._retry < 8:
+            run_on_ui_thread(self._retry_load, 1000)
+        else:
+            self.plugin._toast("Каталог пуст — открой раздел «Подарки» и попробуй снова")
+
+    def _refresh(self):
+        try:
+            action_bar = self.plugin._jfield(self.fragment, "actionBar")
+            if action_bar is not None:
+                count = len(self.items or [])
+                try:
+                    action_bar.setSubtitle(("%d NFT" % count) if count else "Пусто")
+                except Exception:
+                    pass
+            if self.adapter is not None:
+                self.adapter.update(True)
+                list_view = self.plugin._jfield(self.fragment, "listView")
+                if list_view is not None:
+                    try:
+                        list_view.scrollToPosition(0)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _make_cell(self, factory, gift):
+        """У asStarGift между сборками разная арность — пробуем по убыванию."""
+        for index in range(6):
+            try:
+                cell = factory.asStarGift(*([0, gift] + [False] * (5 - index)))
+            except Exception:
+                continue
+            if cell is not None:
+                if self._cell_variant != index:
+                    self._cell_variant = index
+                    self.plugin.log("catalog: asStarGift argc=%d" % (7 - index))
+                return cell
+        return None
+
+    def _fill(self, items, adapter):
+        plugin = self.plugin
+        try:
+            factory = jclass("org.telegram.ui.Gifts.GiftSheet$GiftCell$Factory")
+        except Exception as error:
+            plugin.log("catalog: нет GiftCell.Factory: " + repr(error))
+            return
+        added = 0
+        for gift in list(self.items or []):
+            plugin._unsell(gift)
+            cell = self._make_cell(factory, gift)
+            if cell is None:
+                continue
+            try:
+                cell.object = gift
+            except Exception:
+                pass
+            items.add(cell)
+            added += 1
+        plugin.log("catalog: fill %d/%d" % (added, len(self.items or [])))
+
+    def _click_item(self, item):
+        plugin = self.plugin
+        try:
+            gift = getattr(item, "object", None) or plugin._jfield(item, "object")
+            if gift is None:
+                return
+            try:
+                self.fragment.finishFragment()
+            except Exception:
+                pass
+            plugin._catalog_ctrl = None
+            run_on_ui_thread(lambda: plugin._pick_base_gift(gift), 120)
+        except Exception as error:
+            plugin.log("catalog click: " + repr(error))
+
 
 class CustomNFTPlugin(BasePlugin):
 
@@ -165,6 +389,10 @@ class CustomNFTPlugin(BasePlugin):
         self._catalog_sheet = None
         self._native_sheet = None
         self._sheet_hook_refs = []
+        self._catalog_hook_refs = []
+        self._catalog_hooks_done = False
+        self._catalog_ctrl = None
+        self._image_observer = None
         hooked = []
         for name in SAVED_GIFTS_REQUESTS:
             try:
@@ -181,12 +409,17 @@ class CustomNFTPlugin(BasePlugin):
     def on_plugin_unload(self):
         self._close_sheet()
         self._close_catalog()
-        for ref in getattr(self, "_sheet_hook_refs", []) or []:
+        self._stop_image_result()
+        for ref in (getattr(self, "_sheet_hook_refs", []) or []) + \
+                   (getattr(self, "_catalog_hook_refs", []) or []):
             try:
                 self.unhook_method(ref)
             except Exception:
                 continue
         self._sheet_hook_refs = []
+        self._catalog_hook_refs = []
+        self._catalog_hooks_done = False
+        self._catalog_ctrl = None
 
     # ==================================================================
     # нативный шит подарка: тап по проценту открывает каталог
@@ -503,6 +736,9 @@ class CustomNFTPlugin(BasePlugin):
                          "Выключено — видно и на чужих профилях (локально)", "msg_contacts"),
             self._toggle("pin_to_top", "Закреплять в профиле", False,
                          "Флаг pinned_to_top у новых NFT", "msg_pin"),
+            self._toggle("native_catalog", "Нативный каталог", True,
+                         "Открывать каталог на экране Telegram, как в eblanNFT",
+                         "msg_premium_liststar"),
             self._toggle("native_constructor", "Нативный конструктор", True,
                          "Открывать StarGiftPreviewSheet Telegram, как в eblanNFT",
                          "msg_photo_settings"),
@@ -888,8 +1124,90 @@ class CustomNFTPlugin(BasePlugin):
     # каталог NFT
     # ==================================================================
 
+    def _resale_fragment_class(self):
+        name = "org.telegram.ui.Gifts.ResaleGiftsFragment"
+        try:
+            if find_class is not None:
+                fragment_class = find_class(name)
+                if fragment_class is not None:
+                    return fragment_class
+        except Exception:
+            pass
+        try:
+            from java.lang import Class as JavaClass
+            return JavaClass.forName(name)
+        except Exception:
+            return None
+
+    def _install_catalog_hooks(self):
+        """Ставим лениво: методы фрагмента каталога зовутся, только пока он открыт."""
+        if getattr(self, "_catalog_hooks_done", False):
+            return True
+        if MethodHook is None or _CatalogFillHook is None or getattr(self, "hook_method", None) is None:
+            self.log("catalog hooks: MethodHook недоступен")
+            return False
+        fragment_class = self._resale_fragment_class()
+        if fragment_class is None:
+            self.log("catalog hooks: ResaleGiftsFragment не найден")
+            return False
+        hooks = {"updateList": _CatalogUpdateHook, "fillItems": _CatalogFillHook,
+                 "onItemClick": _CatalogClickHook}
+        refs = []
+        try:
+            for method in fragment_class.getDeclaredMethods():
+                try:
+                    hook = hooks.get(str(method.getName()))
+                    if hook is None:
+                        continue
+                    method.setAccessible(True)
+                    ref = self.hook_method(method, hook(self))
+                    if ref is not None:
+                        refs.append(ref)
+                except Exception:
+                    continue
+        except Exception as error:
+            self.log("catalog hooks: " + repr(error))
+            return False
+        if not refs:
+            self.log("catalog hooks: методы не найдены")
+            return False
+        self._catalog_hook_refs = refs
+        self._catalog_hooks_done = True
+        self.log("catalog hooks: %d" % len(refs))
+        return True
+
+    def _unsell(self, gift):
+        """Снимаем ленту «продан» с ячейки каталога — она тут не по делу."""
+        try:
+            self._jset(gift, "sold_out", False)
+        except Exception:
+            pass
+        total = self._to_int(getattr(gift, "availability_total", 0), 0)
+        if self._to_int(getattr(gift, "availability_remains", 0), 0) <= 0:
+            self._jset(gift, "availability_remains", total if total > 0 else 1)
+
+    def _open_native_catalog(self):
+        if jclass is None or get_last_fragment is None:
+            return False
+        if not self.get_setting("native_catalog", True):
+            return False
+        if not self._install_catalog_hooks():
+            return False
+        try:
+            self._close_catalog()
+            self._catalog_ctrl = None
+            _NativeCatalog(self).show()
+            return True
+        except Exception as error:
+            self.log("native catalog: " + repr(error))
+            self._catalog_ctrl = None
+            return False
+
     def _open_catalog(self):
-        """Каталог — только выбор подарка, как в eblanNFT."""
+        """Каталог NFT: сначала настоящий экран Telegram (как «Мои подарки → + →
+        NFT подарок» в eblanNFT), и только если он не поднялся — свой BottomSheet."""
+        if self._open_native_catalog():
+            return
         if BottomSheet is None:
             self._toast("UI недоступен")
             return
@@ -2004,6 +2322,14 @@ class CustomNFTPlugin(BasePlugin):
         class _Touch(dynamic_proxy(View.OnTouchListener)):
             def onTouch(self2, view, event):
                 try:
+                    # палитра забирает жест себе, иначе ScrollView перехватит его
+                    # на первом же движении пальца и цвет «прыгнет»
+                    parent = view.getParent()
+                    if parent is not None:
+                        parent.requestDisallowInterceptTouchEvent(True)
+                except Exception:
+                    pass
+                try:
                     width = max(int(view.getWidth() or 1), 1)
                     height = max(int(view.getHeight() or 1), 1)
                     x = min(max(float(event.getX()) / width, 0.0), 1.0)
@@ -2071,12 +2397,26 @@ class CustomNFTPlugin(BasePlugin):
             hlp.topMargin = AndroidUtilities.dp(10)
             col.addView(hex_view, hlp)
 
+            # пресеты идут сразу под превью: ниже лежит квадрат насыщенности,
+            # он забирает себе жесты, и доскроллить до них было нечем
+            presets_title = TextView(ctx)
+            presets_title.setText("Пресеты")
+            presets_title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14)
+            presets_title.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
+            ptlp = LinearLayout.LayoutParams(-1, -2)
+            ptlp.topMargin = AndroidUtilities.dp(14)
+            col.addView(presets_title, ptlp)
+
+            presets_host = LinearLayout(ctx)
+            presets_host.setOrientation(LinearLayout.VERTICAL)
+            col.addView(presets_host, LinearLayout.LayoutParams(-1, -2))
+
             square = FrameLayout(ctx)
             sq_dot = self._dot(ctx)
             square.addView(sq_dot, FrameLayout.LayoutParams(
                 AndroidUtilities.dp(14), AndroidUtilities.dp(14), Gravity.LEFT | Gravity.TOP))
             sqlp = LinearLayout.LayoutParams(-1, AndroidUtilities.dp(170))
-            sqlp.topMargin = AndroidUtilities.dp(8)
+            sqlp.topMargin = AndroidUtilities.dp(14)
             col.addView(square, sqlp)
 
             hue_bar = FrameLayout(ctx)
@@ -2087,18 +2427,6 @@ class CustomNFTPlugin(BasePlugin):
             hblp = LinearLayout.LayoutParams(-1, AndroidUtilities.dp(26))
             hblp.topMargin = AndroidUtilities.dp(12)
             col.addView(hue_bar, hblp)
-
-            presets_title = TextView(ctx)
-            presets_title.setText("Пресеты")
-            presets_title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14)
-            presets_title.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
-            ptlp = LinearLayout.LayoutParams(-1, -2)
-            ptlp.topMargin = AndroidUtilities.dp(16)
-            col.addView(presets_title, ptlp)
-
-            presets_host = LinearLayout(ctx)
-            presets_host.setOrientation(LinearLayout.VERTICAL)
-            col.addView(presets_host, LinearLayout.LayoutParams(-1, -2))
 
             def paint_preview():
                 try:
@@ -2218,6 +2546,13 @@ class CustomNFTPlugin(BasePlugin):
                 except Exception:
                     circle.setColor(self._argb_signed(preset[1]))
                 swatch.setBackground(self._ripple_bg(circle))
+                # подпись внутри кружка: пресет видно, даже если градиент не собрался
+                caption = TextView(ctx)
+                caption.setText(preset[0])
+                caption.setGravity(Gravity.CENTER)
+                caption.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11)
+                caption.setTextColor(self._argb_signed(preset[3]))
+                swatch.addView(caption, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
                 swatch.setOnClickListener(self._click(lambda v, p=preset: apply_preset(p)))
                 wlp = LinearLayout.LayoutParams(0, AndroidUtilities.dp(56), 1.0)
                 wlp.rightMargin = AndroidUtilities.dp(8)
@@ -2322,6 +2657,162 @@ class CustomNFTPlugin(BasePlugin):
         self._gradient_sheet = None
 
     def _pick_custom_pattern(self, state=None):
+        """Отправляем пользователя в системный проводник; если тот недоступен —
+        показываем прежний список файлов из папок Telegram."""
+        if self._open_system_picker(state):
+            return
+        self._pick_pattern_from_disk(state)
+
+    def _open_system_picker(self, state=None):
+        ctx = self._context()
+        if ctx is None or jclass is None or dynamic_proxy is None:
+            return False
+        if not self._await_image_result(state):
+            return False
+        try:
+            Intent = jclass("android.content.Intent")
+            intent = Intent(Intent.ACTION_GET_CONTENT)
+            intent.setType("image/*")
+            try:
+                intent.addCategory(Intent.CATEGORY_OPENABLE)
+            except Exception:
+                pass
+            chooser = Intent.createChooser(intent, "Картинка для узора")
+            ctx.startActivityForResult(chooser, PICK_IMAGE_REQUEST)
+            return True
+        except Exception as error:
+            self.log("system picker: " + repr(error))
+            self._stop_image_result()
+            return False
+
+    def _await_image_result(self, state=None):
+        """Ждём ответ проводника: клиент рассылает его как onActivityResultReceived."""
+        try:
+            from org.telegram.messenger import NotificationCenter
+        except Exception:
+            return False
+        event = getattr(NotificationCenter, "onActivityResultReceived", None)
+        if event is None:
+            return False
+        self._stop_image_result()
+        plugin = self
+
+        try:
+            Delegate = jclass("org.telegram.messenger.NotificationCenter$NotificationCenterDelegate")
+
+            class _Observer(dynamic_proxy(Delegate)):
+                def didReceivedNotification(self2, event_id, account, args):
+                    try:
+                        plugin._on_image_result(args, state)
+                    except Exception as error:
+                        plugin.log("image result: " + repr(error))
+
+            observer = _Observer()
+        except Exception as error:
+            self.log("image observer: " + repr(error))
+            return False
+
+        # ссылку держим сами: без неё прокси соберёт сборщик мусора до ответа
+        self._image_observer = observer
+        self._image_event = event
+        try:
+            run_on_ui_thread(lambda: NotificationCenter.getGlobalInstance()
+                             .addObserver(observer, event))
+        except Exception as error:
+            self.log("image observer add: " + repr(error))
+            self._image_observer = None
+            return False
+        return True
+
+    def _stop_image_result(self):
+        observer = getattr(self, "_image_observer", None)
+        event = getattr(self, "_image_event", None)
+        self._image_observer = None
+        if observer is None or event is None:
+            return
+        try:
+            from org.telegram.messenger import NotificationCenter
+            run_on_ui_thread(lambda: NotificationCenter.getGlobalInstance()
+                             .removeObserver(observer, event))
+        except Exception:
+            pass
+
+    def _on_image_result(self, args, state=None):
+        try:
+            request = int(args[0])
+        except Exception:
+            return
+        if request != PICK_IMAGE_REQUEST:
+            return
+        self._stop_image_result()
+        try:
+            result = int(args[1])
+            data = args[2]
+        except Exception:
+            return
+        if result == 0 or data is None:      # RESULT_CANCELED — пользователь вышел
+            return
+        try:
+            uri = data.getData()
+        except Exception:
+            uri = None
+        if uri is None:
+            self._toast("Проводник не вернул файл")
+            return
+        path = self._import_picked_image(uri)
+        if not path:
+            self._toast("Не смог прочитать выбранный файл")
+            return
+        self._use_pattern_file(path, state)
+
+    def _import_picked_image(self, uri):
+        """Копируем выбранное фото к себе: URI проводника живёт недолго,
+        а рисуем мы через BitmapFactory.decodeFile по пути."""
+        ctx = self._context()
+        if ctx is None or jclass is None:
+            return ""
+        stream = out = None
+        try:
+            resolver = ctx.getContentResolver()
+            extension = MIME_EXT.get(str(resolver.getType(uri) or "").lower(), ".jpg")
+            folder = os.path.join(str(ctx.getFilesDir().getAbsolutePath()), "custom_nft_patterns")
+            if not os.path.isdir(folder):
+                os.makedirs(folder)
+            target = os.path.join(folder, "pattern_%d%s" % (int(time.time()), extension))
+
+            stream = resolver.openInputStream(uri)
+            if stream is None:
+                return ""
+            out = jclass("java.io.FileOutputStream")(target)
+            buffer = jarray(jbyte)(65536)
+            while True:
+                read = int(stream.read(buffer))
+                if read <= 0:
+                    break
+                out.write(buffer, 0, read)
+            out.flush()
+            return target if os.path.isfile(target) else ""
+        except Exception as error:
+            self.log("import image: " + repr(error))
+            return ""
+        finally:
+            for closeable in (out, stream):
+                try:
+                    if closeable is not None:
+                        closeable.close()
+                except Exception:
+                    pass
+
+    def _use_pattern_file(self, path, state=None):
+        data = {"custom": "pattern", "name": os.path.splitext(os.path.basename(path))[0],
+                "path": path, "rarity": 0.0}
+        self.set_setting("custom_pattern_json", json.dumps(data), reload_settings=True)
+        self._toast("Узор из фото сохранён")
+        if state is not None:
+            state["pattern"] = dict(data)
+            self._refresh_state(state)
+
+    def _pick_pattern_from_disk(self, state=None):
         ctx = self._context()
         if ctx is None or AlertDialogBuilder is None:
             self._toast("UI недоступен")
@@ -2338,16 +2829,8 @@ class CustomNFTPlugin(BasePlugin):
                 path = files[which]
             except Exception:
                 return
-            data = {"custom": "pattern", "name": os.path.splitext(os.path.basename(path))[0],
-                    "path": path, "rarity": 0.0}
-            self.set_setting("custom_pattern_json", json.dumps(data), reload_settings=True)
-            self._toast("Узор из фото сохранён")
             dialog.dismiss()
-            if state is not None:
-                state["pattern"] = dict(data)
-                refresh = state.get("refresh")
-                if refresh:
-                    refresh()
+            self._use_pattern_file(path, state)
 
         try:
             builder = AlertDialogBuilder(ctx)
@@ -2414,19 +2897,25 @@ class CustomNFTPlugin(BasePlugin):
     # ==================================================================
 
     def _bd_colors(self, backdrop):
-        """(center, edge, pattern_color) signed-int для любого вида фона."""
+        """(center, edge, pattern_color) signed-int для любого вида фона.
+
+        Цвета TL-атрибута читаем через _read_color: обычный getattr на приватном
+        поле отдаёт 0, а нулевой цвет — это чёрная карточка вместо фона. Нули
+        добиваем пресетом по имени фона, как это делает _fix_backdrop_colors."""
         if backdrop is None:
             return None, None, None
         if isinstance(backdrop, dict):
-            return (self._argb_signed(backdrop.get("center") or 0),
-                    self._argb_signed(backdrop.get("edge") or 0),
-                    self._argb_signed(backdrop.get("pattern_color") or 0xFFFFFF))
-        try:
-            return (self._argb_signed(getattr(backdrop, "center_color", 0) or 0),
-                    self._argb_signed(getattr(backdrop, "edge_color", 0) or 0),
-                    self._argb_signed(getattr(backdrop, "pattern_color", 0) or 0xFFFFFF))
-        except Exception:
-            return None, None, None
+            values = [self._to_int(backdrop.get(key), 0) & 0xFFFFFF
+                      for key in ("center", "edge", "pattern_color")]
+        else:
+            try:
+                values = [self._read_color(backdrop, field) & 0xFFFFFF
+                          for field in ("center_color", "edge_color", "pattern_color")]
+            except Exception:
+                return None, None, None
+        preset = self._preset_for(self._raw_name(backdrop))
+        return tuple(self._argb_signed(value or preset[index + 1])
+                     for index, value in enumerate(values))
 
     def _document_of(self, obj):
         if obj is None or isinstance(obj, dict):
@@ -3395,10 +3884,16 @@ class CustomNFTPlugin(BasePlugin):
             return ""
         if isinstance(obj, dict):
             return str(obj.get("name") or "")
-        try:
-            return str(getattr(obj, "name", "") or "")
-        except Exception:
-            return ""
+        # getattr на приватном поле отдаёт пусто — тогда идём рефлексией,
+        # иначе все фоны становятся безымянными и получают один запасной пресет
+        for getter in (lambda: getattr(obj, "name", ""), lambda: self._jfield(obj, "name")):
+            try:
+                name = str(getter() or "")
+            except Exception:
+                name = ""
+            if name:
+                return name
+        return ""
 
     def _rarity_of(self, obj):
         if obj is None:

@@ -492,4 +492,79 @@ print("45. редкость: кнопка", create_attr.rarity_permille, "· с�
 assert p._augment_attrs(raw, []) is raw
 print("46. без доноров список атрибутов возвращается как есть")
 
+
+# ---------------------------------------------------------------- v1.10
+# --- фон читается у приватных полей, а не превращается в чёрный квадрат ---
+class PrivateBackdrop:
+    """Поля отдаёт только рефлексия — как в сборках, где они приватные."""
+    def __init__(self, name, center=0, edge=0, pattern=0):
+        self._data = {"name": name, "center_color": center,
+                      "edge_color": edge, "pattern_color": pattern}
+
+    def getClass(self):
+        data = self._data
+
+        class F:
+            def __init__(self, value): self._v = value
+            def setAccessible(self, flag): pass
+            def get(self, obj): return self._v
+
+        class C:
+            def getSimpleName(self): return "TL_starGiftAttributeBackdrop"
+            def getName(self): return "org.telegram.tgnet.tl.TL_stars$TL_starGiftAttributeBackdrop"
+            def getDeclaredField(self, n):
+                if n in data:
+                    return F(data[n])
+                raise Exception("no field " + n)
+            def getSuperclass(self): return None
+
+        return C()
+
+hidden = PrivateBackdrop("Deep Space", 0x112233, 0x445566, 0xAABBCC)
+assert p._raw_name(hidden) == "Deep Space"
+print("47. имя фона достаётся рефлексией:", p._raw_name(hidden))
+
+assert p._bd_colors(hidden) == (p._argb_signed(0x112233), p._argb_signed(0x445566),
+                                p._argb_signed(0xAABBCC))
+print("48. цвета фона читаются у приватных полей, карточка не чёрная")
+
+# нулевые цвета -> запасной пресет по имени, а не один и тот же на всех
+blank_a, blank_b = PrivateBackdrop("Aurora"), PrivateBackdrop("Nebula")
+black = p._argb_signed(0)
+assert p._bd_colors(blank_a)[0] != black and p._bd_colors(blank_b)[0] != black
+assert p._bd_colors(blank_a) != p._bd_colors(blank_b)
+print("49. пустые цвета -> разные пресеты:", hex(p._bd_colors(blank_a)[0] & 0xFFFFFF),
+      hex(p._bd_colors(blank_b)[0] & 0xFFFFFF))
+
+# свой фон отдаёт ровно те цвета, что выбрал пользователь
+assert p._bd_colors({"center": 0x010203, "edge": 0x040506, "pattern_color": 0x070809}) == (
+    p._argb_signed(0x010203), p._argb_signed(0x040506), p._argb_signed(0x070809))
+assert p._bd_colors(None) == (None, None, None)
+print("50. свой фон отдаёт выбранные цвета, пустой — (None, None, None)")
+
+# --- узор из проводника кладётся в настройки и в состояние конструктора ---
+picked = {}
+p._toast = lambda m: picked.setdefault("toast", m)
+st = {"refresh": lambda: picked.setdefault("refreshed", True)}
+p._use_pattern_file("/data/user/0/app/files/custom_nft_patterns/pattern_1.png", st)
+stored = p._custom_pattern()
+assert stored and stored["path"].endswith("pattern_1.png") and stored["custom"] == "pattern"
+assert st["pattern"]["name"] == "pattern_1" and picked.get("refreshed") is True
+print("51. фото из проводника сохранено и подставлено в конструктор:", stored["name"])
+
+# --- ячейка каталога: лента «продан» снимается ---
+class SoldGift:
+    def __init__(self):
+        self.sold_out, self.availability_total, self.availability_remains = True, 500, 0
+
+p._unsell(sold := SoldGift())
+assert sold.sold_out is False and sold.availability_remains == 500
+print("52. с ячейки каталога снята лента «продан», остаток:", sold.availability_remains)
+
+# --- без MethodHook нативный каталог не поднимается и не мешает старому ---
+assert cn.MethodHook is None and cn._CatalogFillHook is None
+assert p._install_catalog_hooks() is False
+assert p._open_native_catalog() is False
+print("53. без MethodHook каталог падает на свой BottomSheet")
+
 print("\nВСЕ ПРОВЕРКИ ПРОЙДЕНЫ")

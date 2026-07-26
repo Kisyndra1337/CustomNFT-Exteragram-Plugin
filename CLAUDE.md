@@ -9,9 +9,9 @@
 
 | Файл | Что это | Статус |
 |---|---|---|
-| `plugins/custom_nft.py` (= `.plugin`) | Основной плагин, 3690 строк, v1.9.0 | рабочий |
+| `plugins/custom_nft.py` (= `.plugin`) | Основной плагин, v1.10.0 | рабочий |
 | `EXTERAGRAM_SDK_REFERENCE.md` | Конспект SDK по plugins.exteragram.app | справочный |
-| `test_custom_nft.py` | 46 проверок: конструктор, фоны, каталог, цвета | зелёный |
+| `test_custom_nft.py` | 53 проверки: конструктор, фоны, каталог, цвета | зелёный |
 | `test_custom_nft_profile.py` | 11 проверок: подстановка NFT в профиль | зелёный |
 | `test_custom_nft_compat.py` | 13 проверок: работа на урезанном SDK 1.4.3.3 | зелёный |
 
@@ -55,13 +55,15 @@
 
 ---
 
-## 3. Что умеет плагин custom_nft (v1.9.0)
+## 3. Что умеет плагин custom_nft (v1.10.0)
 
 Настройки → **Custom NFT** (вложенная страница, а на старом SDK — плоский список).
 
-1. **Каталог NFT** — отдельный BottomSheet: шапка «Каталог NFT / N NFT» + «Balance ⭐ N»,
-   сетка 3-в-ряд, ячейка = стикер + диагональная лента «limited» + пилюля цены.
-   Тап → закрывает каталог, грузит атрибуты подарка, открывает конструктор.
+1. **Каталог NFT** — по умолчанию **нативный**: перехватываем `ResaleGiftsFragment`
+   и рисуем в нём подарки настоящими ячейками Telegram (`GiftSheet$GiftCell$Factory`),
+   как «Мои подарки → + → NFT подарок» в eblanNFT. Тап уходит в `_pick_base_gift`.
+   Если фрагмент или хуки недоступны — свой BottomSheet: шапка «Каталог NFT / N NFT» +
+   «Balance ⭐ N», сетка 3-в-ряд, ячейка = стикер + лента «limited» + пилюля цены.
 2. **Конструктор** — по умолчанию **нативный** `org.telegram.ui.Stars.StarGiftPreviewSheet`
    (порт из eblanNFT), иначе свой экран: карточка-шапка (радиальный градиент, скаттер узора,
    модель, название, «Random Traits», три чипа) + сетка + плавающие табы
@@ -70,9 +72,11 @@
    градиентов), шкала оттенка, маркеры за пальцем, HEX, три слота (центр/края/узор),
    8 пресетов. Кнопки «Применить» (разово) и «Сохранить» (в список).
    Фонов может быть сколько угодно, есть «Мои фоны» с изменением и удалением.
-4. **Свой узор из фото** — картинка из папок Telegram / Pictures / Download / DCIM,
-   рисуется через `BitmapFactory` + `ImageView`. **В профиль не попадает** (TL-узору нужен
-   `document`), плагин предупреждает тостом.
+4. **Свой узор из фото** — открывается системный проводник (`ACTION_GET_CONTENT`),
+   выбранный файл копируется в `filesDir/custom_nft_patterns` и рисуется через
+   `BitmapFactory` + `ImageView`. Если проводник не поднялся — прежний список файлов
+   из папок Telegram / Pictures / Download / DCIM. **В профиль не попадает**
+   (TL-узору нужен `document`), плагин предупреждает тостом.
 5. **Показ в профиле** — сборка `TL_stars$TL_starGiftUnique` + `TL_savedStarGift`,
    сериализация в base64 в настройки, подстановка в ответ `getSavedStarGifts` и в живой
    `StarsController$GiftsList`.
@@ -85,7 +89,8 @@
 `nft_title`, `nft_num`, `name_model`, `name_backdrop`, `name_pattern`,
 `selection_json`, `my_nfts_json`, `custom_backdrops_json` (+ legacy `custom_backdrop_json`),
 `custom_pattern_json`, `base_gift_id`, `show_in_profile`, `only_self`, `pin_to_top`,
-`native_constructor`, `force_custom_backdrop`, `percent_opens_catalog`, `set_owner`.
+`native_catalog`, `native_constructor`, `force_custom_backdrop`, `percent_opens_catalog`,
+`set_owner`.
 
 ---
 
@@ -110,7 +115,15 @@ lifecycle · хук нативного шита · настройки · сос�
   `_clone_attr` через `newInstance()` + копирование полей рефлексией (static/final пропускаются).
   Тесты 18–20 и 42 это проверяют — если сломать, приложение переименует фон везде.
 - **Чтение полей**: `getattr` часто возвращает 0 для приватных полей → есть `_jfield`
-  (обход иерархии классов) и `_read_color` / `_rarity_of` с двойным путём.
+  (обход иерархии классов) и `_read_color` / `_rarity_of` / `_raw_name` с двойным путём.
+  Новые геттеры TL-полей писать только так: в 1.9.0 `_bd_colors` и `_raw_name` читали
+  через голый `getattr` — цвета выходили нулями (чёрная карточка вместо фона), а имя
+  пустым, из-за чего `_preset_for("")` отдавал всем фонам один пресет (Indigo).
+- **Нативный каталог** (`_NativeCatalog` + `_Catalog*Hook`, порт из eblanNFT): хуки
+  `updateList` / `fillItems` / `onItemClick` у `ResaleGiftsFragment` ставятся лениво,
+  только при открытии каталога, и гасятся `param.setResult(None)` — то есть родной
+  список лотов не строится вообще. Ячейки собирает `GiftSheet$GiftCell$Factory.asStarGift`,
+  арность метода гуляет между сборками, поэтому `_make_cell` перебирает 7→2 аргумента.
 - **Рецепт «чтобы подарок отрисовался в профиле»**: атрибуты в порядке модель → узор → фон,
   ненулевые цвета с альфой, `document`/`sticker` от модели, `_copy_availability`
   (`availability_total`, `availability_issued`, `availability_remains`, `limited=True`),
@@ -132,6 +145,9 @@ lifecycle · хук нативного шита · настройки · сос�
 | 12624–12670 | `_fetch_upgrade_attrs` — запрос атрибутов |
 | 10917–10960 | `_install_gift_sheet_hooks` — хуки нативного шита |
 | 11363–11470 | `_gift_preview` — отрисовка карточки подарка |
+| 6755–7040 | `_NativeCatalog` — каталог на `ResaleGiftsFragment` (перенесён) |
+| 6562–6608 | `_CatUpdateHook` / `_CatFillHook` / `_CatClickHook` (перенесены) |
+| 11846–11866 | `_on_add_gift` — меню «+» в «Мои подарки» |
 
 ---
 
@@ -158,6 +174,12 @@ UI-код — хотя бы прогонять `python3 -m py_compile`.
   или загрузку стикера) и подставить полученный `document_id` в TL-атрибут узора.
 - **Проверка на устройстве**: тап по проценту в нативном окне подарка и наблюдатель за
   выбором фона проверялись только на заглушках — стоит подтвердить на реальной сборке.
+  То же и для нового в 1.10.0: нативный каталог (конструктор `ResaleGiftsFragment`,
+  арность `asStarGift`) и системный выбор фото (`onActivityResultReceived` шлёт
+  `LaunchActivity`) — на заглушках проверены только запасные пути.
+- **Пресеты в редакторе фона**: в 1.10.0 они переехали под превью и получили подписи,
+  потому что снизу их закрывал квадрат насыщенности, который забирал себе жесты.
+  Если на устройстве всё равно не видно — смотреть высоту `BottomSheet` под `ScrollView`.
 - Экспорт/импорт своих NFT и фонов файлом (в eblanNFT это `.profile`, строки 7410–7770).
 - Ценность подарка (`value_amount`/`value_currency`) и авто-оценка по редкости —
   в eblanNFT `_auto_value_for`, строки 13521–13656.
